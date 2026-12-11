@@ -184,13 +184,30 @@ fn ascii85_coz(girdi: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn zlib_coz(girdi: &[u8]) -> Result<Vec<u8>> {
-    use flate2::read::ZlibDecoder;
-    use std::io::Read;
+    use flate2::read::{DeflateDecoder, ZlibDecoder};
+    use std::io::{ErrorKind, Read};
+
     let mut d = ZlibDecoder::new(girdi);
     let mut out = Vec::with_capacity(girdi.len() * 2);
-    d.read_to_end(&mut out)
-        .context("FlateDecode çözülemedi")?;
-    Ok(out)
+    match d.read_to_end(&mut out) {
+        Ok(_) => Ok(out),
+        // Bazı üreticiler (InDesign çıktısını işleyen araçlar) zlib kuyruğundaki
+        // 4 baytlık Adler-32'yi yazmıyor. Deflate gövdesi bütünse ham deflate
+        // olarak çöz; gerçekten yarıda kesilmiş akışta bu deneme de hata verir.
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof && zlib_basligi(girdi) => {
+            let mut d2 = DeflateDecoder::new(&girdi[2..]);
+            let mut out2 = Vec::with_capacity(girdi.len() * 2);
+            d2.read_to_end(&mut out2)
+                .context("FlateDecode çözülemedi")?;
+            Ok(out2)
+        }
+        Err(e) => Err(e).context("FlateDecode çözülemedi"),
+    }
+}
+
+/// 2 baytlık zlib başlığı geçerli mi (CM = deflate, FDICT yok)?
+fn zlib_basligi(girdi: &[u8]) -> bool {
+    girdi.len() > 2 && girdi[0] & 0x0f == 8 && girdi[1] & 0x20 == 0
 }
 
 fn filtre_adlari(stream: &Stream) -> Vec<String> {
@@ -345,8 +362,8 @@ fn formlari_kur(
             .unwrap_or_else(|_| Object::Dictionary(Dictionary::new()));
         let (w, h, x0, y0) = sayfa_olcusu_koken(&page_dict);
         let rot = sayfa_donusu(doc, &page_dict);
-        let icerik_ham = sayfa_icerik_coz(doc, pid)
-            .with_context(|| format!("sayfa {n} içeriği çözülemedi"))?;
+        let icerik_ham =
+            sayfa_icerik_coz(doc, pid).with_context(|| format!("sayfa {n} içeriği çözülemedi"))?;
 
         // Görüntüleme uzayı: /Rotate 90/270 ise genişlik/yükseklik yer değiştirir.
         // Matris, kırpma kökenini sıfıra çekip /Rotate'i tek adımda uygular.
@@ -616,7 +633,17 @@ pub fn ikiup_pdf_uret(
         if let Some(n) = sol {
             let (fid, w, h) = formlar[&n];
             xobj.set("FmL", Object::Reference(fid));
-            do_parcasi(&mut icerik, "FmL", w, h, 0.0, 0.0, cell_w - orta / 2.0, LAND_H, dis);
+            do_parcasi(
+                &mut icerik,
+                "FmL",
+                w,
+                h,
+                0.0,
+                0.0,
+                cell_w - orta / 2.0,
+                LAND_H,
+                dis,
+            );
         }
         if let Some(n) = sag {
             let (fid, w, h) = formlar[&n];
@@ -663,7 +690,9 @@ pub fn ikiup_pdf_uret(
         let d = o.as_dict_mut().context("Pages sözlük değil")?;
         d.set(
             "Kids",
-            yeni.iter().map(|id| Object::Reference(*id)).collect::<Vec<_>>(),
+            yeni.iter()
+                .map(|id| Object::Reference(*id))
+                .collect::<Vec<_>>(),
         );
         d.set("Count", Object::Integer(yeni.len() as i64));
     }
@@ -699,6 +728,29 @@ mod tests {
         assert_eq!(ascii85_coz(b"z").unwrap(), vec![0, 0, 0, 0]);
         // Beyaz boşluklar yoksayılır
         assert_eq!(ascii85_coz(b"9jqo^\n 9jqo^").unwrap(), b"Man Man ");
+    }
+
+    #[test]
+    fn zlib_checksumsuz_akis() {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        // InDesign kaynaklı PDF'lerde görülen 4 baytlık boş akış:
+        // zlib başlığı + boş deflate bloğu, Adler-32 kuyruğu yok.
+        assert_eq!(
+            zlib_coz(&[0x48, 0x89, 0x03, 0x00]).unwrap(),
+            Vec::<u8>::new()
+        );
+
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(b"merhaba dunya").unwrap();
+        let tam = enc.finish().unwrap();
+        assert_eq!(zlib_coz(&tam).unwrap(), b"merhaba dunya");
+        // Kuyruk eksik ama deflate gövdesi bütün: kabul edilmeli.
+        assert_eq!(zlib_coz(&tam[..tam.len() - 4]).unwrap(), b"merhaba dunya");
+        // Gövde yarıda: gerçek bozulma, hata verilmeli.
+        assert!(zlib_coz(&tam[..tam.len() / 2]).is_err());
     }
 
     #[test]

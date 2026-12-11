@@ -9,7 +9,14 @@ fn main() {
         let out = std::env::var("OUT_DIR").unwrap_or_else(|_| ".".into());
         let obje = format!("{out}/uygulama_simgesi.o");
         let derleme = std::process::Command::new("windres")
-            .args(["--input", "assets/app.rc", "--output", &obje, "--output-format", "coff"])
+            .args([
+                "--input",
+                "assets/app.rc",
+                "--output",
+                &obje,
+                "--output-format",
+                "coff",
+            ])
             .status();
         match derleme {
             Ok(st) if st.success() => {

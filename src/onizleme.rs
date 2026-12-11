@@ -57,10 +57,7 @@ fn yuz_svg(
 
 /// Katlanmış okuma sırası şeridi: kitap okunurken 1. sayfadan son sayfaya hangi yaprak/yüz?
 /// Basit liste: her mantıksal sayfa için (yaprak, yüz, taraf).
-pub fn katlama_aciklamasi(
-    fasikuller: &[Vec<Option<u32>>],
-    yuzler: &[(usize, Vec<Yuz>)],
-) -> String {
+pub fn katlama_aciklamasi(fasikuller: &[Vec<Option<u32>>], yuzler: &[(usize, Vec<Yuz>)]) -> String {
     let mut m = String::new();
     let _ = writeln!(
         m,
@@ -71,16 +68,21 @@ pub fn katlama_aciklamasi(
         let _ = writeln!(m, "<h3>Fasikül {}</h3><ol>", fi + 1);
         // Mantıksal sıra = fas içindeki sıra (None'lar dahil numaralandırılır)
         for (i, o) in fas.iter().enumerate() {
-            let (tabaka, yuz, taraf) = yuzler[fi].1.iter().enumerate().find_map(|(yi, (l, r))| {
-                if l == o && o.is_some() || r == o && o.is_some() {
-                    let t = yi / 2 + 1;
-                    let y = if yi % 2 == 0 { "ÖN" } else { "ARKA" };
-                    let s = if l == o { "sol" } else { "sağ" };
-                    Some((t, y, s))
-                } else {
-                    None
-                }
-            }).unwrap_or((0, "—", "—"));
+            let (tabaka, yuz, taraf) = yuzler[fi]
+                .1
+                .iter()
+                .enumerate()
+                .find_map(|(yi, (l, r))| {
+                    if l == o && o.is_some() || r == o && o.is_some() {
+                        let t = yi / 2 + 1;
+                        let y = if yi % 2 == 0 { "ÖN" } else { "ARKA" };
+                        let s = if l == o { "sol" } else { "sağ" };
+                        Some((t, y, s))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or((0, "—", "—"));
             let ad = match o {
                 Some(n) => format!("<b>{n}</b>. sayfa"),
                 None => "boş sayfa".into(),
@@ -97,11 +99,7 @@ pub fn katlama_aciklamasi(
 }
 
 /// Önizlemeyi `dizin` altına yazar, `index.html` yolunu döner.
-pub fn html_onizleme_yaz(
-    sayfalar: &[u32],
-    grup: usize,
-    dizin: &Path,
-) -> Result<PathBuf> {
+pub fn html_onizleme_yaz(sayfalar: &[u32], grup: usize, dizin: &Path) -> Result<PathBuf> {
     let fasikuller = crate::dizilim::gruplara_bol(sayfalar, grup);
     // fasikül -> yüzler
     let mut yuzler: Vec<(usize, Vec<Yuz>)> = Vec::new();
@@ -116,12 +114,19 @@ pub fn html_onizleme_yaz(
         for (yi, (sol, sag)) in ys.iter().enumerate() {
             let tabaka = yi / 2 + 1;
             let on_mu = yi % 2 == 0;
-            let ad = format!("fas{fi}-tabaka{tabaka}-{}.svg", if on_mu { "on" } else { "arka" });
+            let ad = format!(
+                "fas{fi}-tabaka{tabaka}-{}.svg",
+                if on_mu { "on" } else { "arka" }
+            );
             let svg = yuz_svg(tabaka, *fi, on_mu, sol, sag);
             std::fs::write(dizin.join(&ad), svg)?;
             let baslik = format!(
                 "Fasikül {fi} • {tabaka}. tabaka • {}",
-                if on_mu { "ÖN [sol | sağ]" } else { "ARKA [sol | sağ]" }
+                if on_mu {
+                    "ÖN [sol | sağ]"
+                } else {
+                    "ARKA [sol | sağ]"
+                }
             );
             let _ = writeln!(
                 kartlar,

@@ -163,7 +163,9 @@ fn main() -> Result<()> {
             Mod::Kitapcik => {
                 let idx = onizleme::html_onizleme_yaz(&secili, cli.grup, &dizin)?;
                 println!("Görsel önizleme: {}", idx.display());
-                println!("Tarayıcıda açın; her SVG bir A4 yüzdür (ÖN/ARKA aynı yaprağın iki yüzüdür).");
+                println!(
+                    "Tarayıcıda açın; her SVG bir A4 yüzdür (ÖN/ARKA aynı yaprağın iki yüzüdür)."
+                );
             }
             _ => println!("(Görsel önizleme şimdilik sadece --mod kitapcik içindir.)"),
         }
@@ -172,7 +174,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let cikti = cli.cikti.clone().context("--cikti gerekli (örn --cikti kitap-kitapcik.pdf)")?;
+    let cikti = cli
+        .cikti
+        .clone()
+        .context("--cikti gerekli (örn --cikti kitap-kitapcik.pdf)")?;
     let ayar = baski::BaskiAyar {
         kenar_boslugu_mm: cli.kenar_boslugu_mm,
         orta_pay_mm: cli.orta_pay_mm,
@@ -216,7 +221,7 @@ fn main() -> Result<()> {
             duplex: &cli.duplex_name(),
             renkli: !cli.siyah_beyaz,
         };
-        yazici::pdf_yazdir_sec(&cikti, &sec)?;
+        println!("{}", yazici::pdf_yazdir_bilgi(&cikti, &sec)?);
     } else {
         println!("{}", yazici::yazdirma_ipucu());
         println!("      Doğrudan göndermek için aynı komuta --yazdir ekleyin.");

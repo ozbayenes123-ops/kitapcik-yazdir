@@ -23,7 +23,6 @@ pub fn gizli(mut cmd: std::process::Command) -> std::process::Command {
 }
 
 /// PATH içinde çalıştırılabilir arar (ayırıcı platforma göre doğru işlenir).
-#[cfg(not(windows))]
 fn yolda_bul(ad: &str) -> Option<String> {
     let path = std::env::var_os("PATH")?;
     for dizin in std::env::split_paths(&path) {
@@ -31,8 +30,75 @@ fn yolda_bul(ad: &str) -> Option<String> {
         if aday.is_file() {
             return Some(aday.to_string_lossy().into_owned());
         }
+        #[cfg(windows)]
+        {
+            let exe = dizin.join(format!("{ad}.exe"));
+            if exe.is_file() {
+                return Some(exe.to_string_lossy().into_owned());
+            }
+        }
     }
     None
+}
+
+/// Ghostscript çalıştırılabilirini bulur (Linux/macOS: `gs`, Windows: `gswin64c`).
+pub(crate) fn gs_bul() -> Option<String> {
+    yolda_bul("gs")
+        .or_else(|| yolda_bul("gswin64c"))
+        .or_else(|| yolda_bul("gswin32c"))
+}
+
+/// PDF'i Ghostscript ile gerçek gri (DeviceGray) kopyaya çevirir.
+///
+/// Neden gerekli: CUPS'ta siyah-beyaz yalnız bir sürücü seçeneğidir
+/// (`ColorModel=KGray`); `Manual_Duplex` gibi sanal kuyruklar bu seçeneği
+/// arka planda gerçek yazıcıya iletmez (işi bölüp kendi `lp` çağrısıyla
+/// gönderir). İçeriğin kendisi gri olursa seçenek kaybolsa bile baskı
+/// siyah-beyaz çıkar. Çıktı `<kök>-sb.pdf` adıyla girdinin yanına yazılır;
+/// çıktı PDF'inden yeni değilse yeniden üretilmez.
+pub fn gri_pdf_uret(pdf: &Path) -> Result<std::path::PathBuf> {
+    let kok = pdf
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "cikti".into());
+    let gri = pdf.with_file_name(format!("{kok}-sb.pdf"));
+    let yeni = match (std::fs::metadata(&gri), std::fs::metadata(pdf)) {
+        (Ok(g), Ok(k)) => g
+            .modified()
+            .ok()
+            .zip(k.modified().ok())
+            .map(|(gm, km)| gm >= km)
+            .unwrap_or(false),
+        _ => false,
+    };
+    if yeni {
+        return Ok(gri);
+    }
+    let gs = gs_bul().context(
+        "Ghostscript (gs) bulunamadı; siyah-beyaz PDF üretilemiyor. \
+         Arch: sudo pacman -S ghostscript",
+    )?;
+    let out = gizli(std::process::Command::new(&gs))
+        .args([
+            "-dNOPAUSE",
+            "-dBATCH",
+            "-dSAFER",
+            "-sDEVICE=pdfwrite",
+            "-sColorConversionStrategy=Gray",
+            "-sProcessColorModel=DeviceGray",
+            "-dPDFSETTINGS=/prepress",
+        ])
+        .arg(format!("-sOutputFile={}", gri.to_string_lossy()))
+        .arg(pdf)
+        .output()
+        .context("Ghostscript çalıştırılamadı")?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "Ghostscript gri dönüşümü başarısız: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(gri)
 }
 
 /// Yazdırma seçenekleri (CLI + GUI ortak).
@@ -120,7 +186,7 @@ pub fn arka_uc_adi() -> &'static str {
 }
 
 /// PDF'i yazıcıya göndermeyi dener.
-pub fn pdf_yazdir(pdf: &Path, yazici: Option<&str>, kopya: u32, duplex: &str) -> Result<()> {
+pub fn pdf_yazdir(pdf: &Path, yazici: Option<&str>, kopya: u32, duplex: &str) -> Result<String> {
     pdf_yazdir_sec(
         pdf,
         &Yazdirma {
@@ -292,9 +358,10 @@ mod win {
         }
     }
 
-    pub fn yazdir(pdf: &Path, s: &Yazdirma) -> Result<()> {
+    pub fn yazdir(pdf: &Path, s: &Yazdirma) -> Result<String> {
         let yazici = s.yazici;
         let kopya = s.kopya;
+        let yazici_str = yazici.unwrap_or("varsayılan yazıcı");
         let pdf_s = pdf
             .to_str()
             .context("çıktı yolu UTF-8 değil, yazdırma atlandı")?;
@@ -328,7 +395,7 @@ mod win {
                     anyhow::bail!("SumatraPDF yazdırma başarısız (kod {st})");
                 }
                 println!("Yazdırma kuyruğa verildi.");
-                Ok(())
+                Ok(format!("SumatraPDF: {yazici_str} (kopya {kopya}, duplex {}, {})", s.duplex, if s.renkli {"renkli"} else {"siyah-beyaz"}))
             }
             ArkaUc::Adobe(exe) => {
                 // AcroRd32/Acrobat: /t "pdf" "yazıcı" — kopya/duplex sürücüden alınır
@@ -347,7 +414,7 @@ mod win {
                 if kopya > 1 {
                     println!("Not: Adobe'ye kopya sayısı aktarılamaz; kopyayı sürücü penceresinden seçin.");
                 }
-                Ok(())
+                Ok(format!("Adobe: {yazici_str} (kopya/duplex sürücü penceresinden; {})", if s.renkli {"renkli"} else {"siyah-beyaz"}))
             }
             ArkaUc::Foxit(exe) => {
                 println!("Foxit bulundu — yazdırılıyor...");
@@ -360,7 +427,7 @@ mod win {
                 if !st.success() {
                     anyhow::bail!("Foxit yazdırma başarısız (kod {st})");
                 }
-                Ok(())
+                Ok(format!("Foxit: {yazici_str} ({})", if s.renkli {"renkli"} else {"siyah-beyaz"}))
             }
             ArkaUc::Yok => {
                 // Son çare: Windows Print eylemi (Edge varsayılıyken genelde çalışmaz).
@@ -375,7 +442,7 @@ mod win {
                 match deneme {
                     Ok(st) if st.success() => {
                         println!("Yazdırma penceresi tetiklendi; sürücüden A4 Yatay + Kısa kenar duplex seçin.");
-                        Ok(())
+                        Ok(format!("Windows yazdırma penceresi açıldı ({yazici_str})"))
                     }
                     _ => anyhow::bail!(
                         "Yazdırma altyapısı yok: varsayılan PDF okuyucunuz (Edge) yazdırmayı desteklemiyor. \
@@ -615,6 +682,35 @@ mod unix {
         Ok(())
     }
 
+    /// `manual-duplex` yapı metninden gerçek yazıcıyı ayıklar (`PRINTER=...`).
+    fn manual_config_printer(metin: &str) -> Option<String> {
+        metin.lines().find_map(|satir| {
+            let (anahtar, deger) = satir.trim().split_once('=')?;
+            if anahtar.trim() != "PRINTER" {
+                return None;
+            }
+            let deger = deger.trim().trim_matches('"').trim_matches('\'');
+            (!deger.is_empty()).then(|| deger.to_string())
+        })
+    }
+
+    /// Hedef `Manual_Duplex` ise aracın yapılandırdığı gerçek yazıcıyı döndürür.
+    /// Sanal kuyruğun PPD'sinde renk modeli yoktur; gerçek değerler onun
+    /// arkasındaki yazıcıda bulunur.
+    fn gercek_yazici(hedef: &str) -> String {
+        if hedef != "Manual_Duplex" {
+            return hedef.to_string();
+        }
+        let taban = std::env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")));
+        let Some(taban) = taban else { return hedef.to_string() };
+        match std::fs::read_to_string(taban.join("manual-duplex").join("config")) {
+            Ok(metin) => manual_config_printer(&metin).unwrap_or_else(|| hedef.to_string()),
+            Err(_) => hedef.to_string(),
+        }
+    }
+
     /// Kuyruğun PPD'sindeki renk seçeneklerinden siyah-beyaz olanı bulur.
     ///
     /// CUPS'ta `ColorModel=Gray` genel bir değer değildir; her sürücü kendi
@@ -664,10 +760,7 @@ mod unix {
         // CMYGray renkli mürekkeplerle gri üretir; metin için KGray daha iyidir.
         for istenen in ["KGray", "Gray", "CMYGray", "Monochrome", "Black"] {
             for (anahtar, degerler) in &adaylar {
-                if let Some(d) = degerler
-                    .iter()
-                    .find(|d| d.eq_ignore_ascii_case(istenen))
-                {
+                if let Some(d) = degerler.iter().find(|d| d.eq_ignore_ascii_case(istenen)) {
                     secenekler.push(format!("{anahtar}={d}"));
                     return secenekler;
                 }
@@ -694,7 +787,7 @@ mod unix {
         )
     }
 
-    pub fn yazdir(pdf: &Path, s: &Yazdirma) -> Result<()> {
+    pub fn yazdir(pdf: &Path, s: &Yazdirma) -> Result<String> {
         let lp = match arka_uc_bul() {
             ArkaUc::Lp(lp) => lp,
             ArkaUc::Yok => anyhow::bail!(
@@ -720,18 +813,19 @@ mod unix {
             "uzun" => "sides=two-sided-long-edge",
             _ => "sides=one-sided",
         });
+        let mut renk_bilgi = String::new();
         if !s.renkli {
-            let renk_sec = siyah_beyaz_secenekleri(&hedef);
-            // Yalnız print-color-mode varsa sürücü PPD'sinde renk modeli
-            // bildirilmemiş demektir; kullanıcıyı sessizce renkli bırakma.
+            // Renk modeli gerçek yazıcıdan sorgulanır: Manual_Duplex'in kendi
+            // PPD'sinde ColorModel yoktur ama arkasındaki HP'de vardır.
+            // İçerik zaten gri PDF olarak gelir (gri_pdf_uret); bu seçenekler
+            // ikinci emniyettir (yalnız siyah mürekkep için).
+            let gercek = gercek_yazici(&hedef);
+            let renk_sec = siyah_beyaz_secenekleri(&gercek);
+            renk_bilgi = format!("siyah-beyaz ({})", renk_sec.join(", "));
             if renk_sec.len() == 1 {
-                println!(
-                    "Uyarı: '{hedef}' sürücüsünde siyah-beyaz renk modeli bildirilmedi; \
-                     yalnız print-color-mode=monochrome gönderiliyor. \
-                     Renkli çıkarsa yazıcı sürücüsünü kontrol edin."
-                );
-            } else {
-                println!("Renk: siyah-beyaz ({})", renk_sec.join(", "));
+                renk_bilgi.push_str(&format!(
+                    " — UYARI: '{gercek}' sürücüsünde siyah-beyaz renk modeli bildirilmedi"
+                ));
             }
             for o in &renk_sec {
                 cmd.arg("-o").arg(o);
@@ -764,7 +858,20 @@ mod unix {
             println!("Uyarı: {}", std_err.trim());
         }
         println!("Yazdırma kuyruğa verildi (yazıcı: {hedef}).");
-        Ok(())
+        let mut bilgi = format!(
+            "Kuyruğa verildi: {hedef} (kopya {}, duplex {}, {})",
+            s.kopya,
+            s.duplex,
+            if s.renkli { "renkli".to_string() } else { renk_bilgi }
+        );
+        if hedef == "Manual_Duplex" {
+            bilgi.push_str(
+                "\nManual_Duplex: önler basılıyor, arkalar bekletiliyor. \
+                 Desteyi çevirip boş yüzler gelecek şekilde koyun, \
+                 sonra `manual-duplex release` çalıştırın.",
+            );
+        }
+        Ok(bilgi)
     }
 
     #[cfg(test)]
@@ -825,6 +932,39 @@ mod unix {
             let sec = siyah_beyaz_ayikla("PageSize/Media Size: *A4\n");
             assert_eq!(sec, vec!["print-color-mode=monochrome".to_string()]);
         }
+
+        #[test]
+        fn manual_config_printer_ayiklanir() {
+            let metin = "PRINTER=HP_Ink_Tank_315\nREVERSE_BACKS=no\nNOTIFY=yes\n";
+            assert_eq!(
+                manual_config_printer(metin),
+                Some("HP_Ink_Tank_315".to_string())
+            );
+            assert_eq!(manual_config_printer("REVERSE_BACKS=no\n"), None);
+            assert_eq!(gercek_yazici("HP_Ink_Tank_315"), "HP_Ink_Tank_315");
+        }
+
+        #[test]
+        fn gri_pdf_uretilir() {
+            if gs_bul().is_none() {
+                return; // Ghostscript yoksa test anlamsız; dönüşüm yolu ayrıca uyarı verir
+            }
+            let ornek = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ornek-kitap.pdf");
+            if !ornek.exists() {
+                return;
+            }
+            let gecici = std::env::temp_dir().join(format!(
+                "kitapcik-gri-test-{}.pdf",
+                std::process::id()
+            ));
+            std::fs::copy(&ornek, &gecici).unwrap();
+            let gri = gri_pdf_uret(&gecici).unwrap();
+            assert!(gri.exists());
+            assert!(gri.file_name().unwrap().to_string_lossy().contains("-sb.pdf"));
+            assert!(std::fs::metadata(&gri).unwrap().len() > 0);
+            let _ = std::fs::remove_file(&gecici);
+            let _ = std::fs::remove_file(&gri);
+        }
     }
 }
 
@@ -860,7 +1000,7 @@ mod diger {
         anyhow::bail!("Bu platformda otomatik kurulum yok")
     }
 
-    pub fn yazdir(_pdf: &Path, _s: &Yazdirma) -> Result<()> {
+    pub fn yazdir(_pdf: &Path, _s: &Yazdirma) -> Result<String> {
         anyhow::bail!("Bu platformda yazdırma desteklenmiyor")
     }
 }
@@ -887,7 +1027,38 @@ pub use diger::{
     yazicilari_listele,
 };
 
-/// PDF'i seçilen yazıcıya gönderir.
-pub fn pdf_yazdir_sec(pdf: &Path, s: &Yazdirma) -> Result<()> {
-    yazdir(pdf, s)
+/// PDF'i seçilen yazıcıya gönderir; yapılanları özetleyen metin döner.
+/// Siyah-beyaz istenirse önce gri (DeviceGray) kopya üretilir ve o gönderilir:
+/// sürücü seçeneği sanal kuyruklarda (Manual_Duplex) kaybolabildiği için
+/// içeriğin kendisi gri olmalıdır. Gri dönüşüm başarısız olursa uyarı
+/// notu eklenir, baskı yine de denenir.
+pub fn pdf_yazdir_bilgi(pdf: &Path, s: &Yazdirma) -> Result<String> {
+    let mut notlar: Vec<String> = Vec::new();
+    let gonder: std::path::PathBuf = if s.renkli {
+        pdf.to_path_buf()
+    } else {
+        match gri_pdf_uret(pdf) {
+            Ok(gri) => {
+                notlar.push(format!("Siyah-beyaz: gri PDF üretildi ({})", gri.display()));
+                gri
+            }
+            Err(e) => {
+                notlar.push(format!(
+                    "UYARI: gri PDF üretilemedi ({e:#}); yalnız sürücü siyah-beyaz seçeneği gönderiliyor."
+                ));
+                pdf.to_path_buf()
+            }
+        }
+    };
+    let ozet = yazdir(&gonder, s)?;
+    Ok(if notlar.is_empty() {
+        ozet
+    } else {
+        format!("{}\n{}", ozet, notlar.join("\n"))
+    })
+}
+
+/// PDF'i seçilen yazıcıya gönderir (eski ad; özeti atar).
+pub fn pdf_yazdir_sec(pdf: &Path, s: &Yazdirma) -> Result<String> {
+    pdf_yazdir_bilgi(pdf, s)
 }
